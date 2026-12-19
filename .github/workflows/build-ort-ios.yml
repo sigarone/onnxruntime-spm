@@ -1,0 +1,238 @@
+name: Build ONNX Runtime iOS pod
+
+on:
+  workflow_dispatch:
+    inputs:
+      ort_tag:
+        description: "ONNX Runtime tag to build"
+        default: "v1.32.0"
+        required: true
+      ort_sha:
+        description: "Expected commit of the tag"
+        default: "fab30a46491a40f5e4c968b80e8a59acbbb91b53"
+        required: true
+      xnnpack:
+        description: "Include the XNNPACK execution provider"
+        type: choice
+        options: ["true", "false"]
+        default: "true"
+      reuse_run_id:
+        description: "Optional: skip the build jobs and assemble from the slices of this earlier run"
+        default: ""
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  XCODE_VERSION: "26.3"
+  MAX_XNN_DELTA_BYTES: "15728640"
+
+jobs:
+  build:
+    if: ${{ inputs.reuse_run_id == '' }}
+    name: build ${{ matrix.id }}
+    runs-on: macos-26
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: main-iphoneos-arm64, variant: main, sysroot: iphoneos, arch: arm64 }
+          - { id: main-iphonesimulator-arm64, variant: main, sysroot: iphonesimulator, arch: arm64 }
+          - { id: main-iphonesimulator-x86_64, variant: main, sysroot: iphonesimulator, arch: x86_64 }
+          # size comparison only: same device slice without XNNPACK
+          - { id: noxnn-iphoneos-arm64, variant: noxnn, sysroot: iphoneos, arch: arm64 }
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout ONNX Runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/onnxruntime
+          ref: ${{ inputs.ort_tag }}
+          path: ort
+          submodules: false
+          persist-credentials: false
+
+      - name: Verify the source commit
+        working-directory: ort
+        run: |
+          got="$(git rev-parse HEAD)"
+          echo "tag commit: $got"
+          [ "$got" = "${{ inputs.ort_sha }}" ] || { echo "::error::commit mismatch"; exit 1; }
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build tools
+        run: |
+          set -e
+          python -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install numpy packaging wheel setuptools pyyaml
+          # same CMake version ORT's own CI uses for this tag
+          cmv="$(cd ort/tools/ci_build && python -c 'from build_tool_info import get_tool_info; print(get_tool_info("cmake").version)' || true)"
+          echo "ORT pinned cmake: '$cmv'"
+          if [ -n "$cmv" ]; then pip install "cmake==$cmv"; fi
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          sudo xcode-select --switch "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          xcodebuild -version
+          "$RUNNER_TEMP/venv/bin/cmake" --version
+
+      - name: Build settings
+        run: python3 .github/ort-ios/make_build_settings.py --xnnpack "${{ matrix.variant == 'main' && inputs.xnnpack || 'false' }}" --out "$RUNNER_TEMP/settings.json"
+
+      - name: Build ${{ matrix.sysroot }}/${{ matrix.arch }}
+        working-directory: ort
+        run: |
+          set -e
+          python tools/ci_build/github/apple/build_apple_framework.py \
+            --build_dir "$PWD/build" --config Release \
+            --only_build_single_sysroot_arch_framework ${{ matrix.sysroot }} ${{ matrix.arch }} \
+            --record_sysroot_arch_framework_build_outputs_to_file "$PWD/build/outputs.txt" \
+            "$RUNNER_TEMP/settings.json"
+          cat build/outputs.txt
+          tar -C build -cf "$RUNNER_TEMP/slice.tar" -T build/outputs.txt
+          ls -la "$RUNNER_TEMP/slice.tar"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: slice-${{ matrix.id }}
+          path: ${{ runner.temp }}/slice.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  assemble:
+    name: assemble, verify, release
+    needs: build
+    if: ${{ always() && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.reuse_run_id != '')) }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout ONNX Runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/onnxruntime
+          ref: ${{ inputs.ort_tag }}
+          path: ort
+          submodules: false
+          persist-credentials: false
+
+      - name: Verify the source commit
+        working-directory: ort
+        run: |
+          got="$(git rev-parse HEAD)"
+          [ "$got" = "${{ inputs.ort_sha }}" ] || { echo "::error::commit mismatch"; exit 1; }
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download slices
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: slice-*
+          path: slices
+          run-id: ${{ inputs.reuse_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Unpack slices
+        run: |
+          set -e
+          sudo xcode-select --switch "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          mkdir -p ort/build cmp
+          for d in slices/slice-main-*; do tar -C ort/build -xf "$d/slice.tar"; done
+          tar -C cmp -xf slices/slice-noxnn-iphoneos-arm64/slice.tar
+          find ort/build -maxdepth 4 -type d | head -30
+
+      - name: XNNPACK size delta
+        id: size
+        run: |
+          set -e
+          a="$(find ort/build/intermediates/iphoneos_arm64 -path '*static_framework/onnxruntime.framework/onnxruntime' | head -1)"
+          b="$(find cmp/intermediates/iphoneos_arm64 -path '*static_framework/onnxruntime.framework/onnxruntime' | head -1)"
+          sa=$(stat -f%z "$a"); sb=$(stat -f%z "$b"); d=$((sa - sb))
+          echo "device slice with variant main: $sa bytes; without XNNPACK: $sb bytes; delta: $d bytes"
+          {
+            echo "### Device slice size (ios arm64, static framework binary)"
+            echo "- selected build (xnnpack=${{ inputs.xnnpack }}): $sa bytes"
+            echo "- without XNNPACK: $sb bytes"
+            echo "- delta: $d bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ inputs.xnnpack }}" = "true" ] && [ "$d" -gt "$MAX_XNN_DELTA_BYTES" ]; then
+            echo "::error::XNNPACK adds more than 15 MB ($d bytes); rerun with xnnpack=false"; exit 1
+          fi
+
+      - name: Assemble xcframework
+        working-directory: ort
+        run: |
+          set -e
+          python3 ../.github/ort-ios/make_build_settings.py --xnnpack "${{ inputs.xnnpack }}" --out "$RUNNER_TEMP/settings.json" >/dev/null
+          python3 tools/ci_build/github/apple/build_apple_framework.py \
+            --build_dir "$PWD/build" --config Release \
+            --only_assemble_xcframework "$RUNNER_TEMP/settings.json"
+          ls -la build/framework_out
+          cat build/xcframework_info.json
+
+      - name: Telemetry and content check (fails the build)
+        run: |
+          .github/ort-ios/check_no_telemetry.sh "$PWD/ort/build/framework_out" "$PWD/ort/build/xcframework_info.json" "${{ inputs.xnnpack }}" 16.0 | tee "$RUNNER_TEMP/check.txt"
+          test "${PIPESTATUS[0]}" = "0"
+          { echo '### Telemetry check'; echo '```'; cat "$RUNNER_TEMP/check.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Zip the pod archive
+        id: zip
+        run: |
+          set -e
+          ver="${{ inputs.ort_tag }}"; ver="${ver#v}"
+          z="pod-onnxruntime-${ver}.zip"
+          ( cd ort/build/framework_out && zip -r -y -X "$GITHUB_WORKSPACE/$z" onnxruntime.xcframework Headers LICENSE )
+          shasum -a 256 "$z" | tee "$z.sha256"
+          unzip -l "$z" | tail -3
+          ls -la "$z"
+          echo "zip=$z" >> "$GITHUB_OUTPUT"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "sha=$(shasum -a 256 "$z" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Re-check the zip content
+        run: |
+          set -e
+          rm -rf "$RUNNER_TEMP/unz" && mkdir "$RUNNER_TEMP/unz"
+          unzip -q "${{ steps.zip.outputs.zip }}" -d "$RUNNER_TEMP/unz"
+          .github/ort-ios/check_no_telemetry.sh "$RUNNER_TEMP/unz" - "${{ inputs.xnnpack }}" 16.0 | tail -3
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.zip.outputs.zip }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pod-archive
+          path: |
+            ${{ steps.zip.outputs.zip }}
+            ${{ steps.zip.outputs.zip }}.sha256
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          tag="${{ steps.zip.outputs.ver }}-binaries"
+          notes="ONNX Runtime ${{ steps.zip.outputs.ver }} (source tag ${{ inputs.ort_tag }}, commit ${{ inputs.ort_sha }}) built for iOS in this repository's workflow run ${{ github.run_id }}. CoreML and CPU execution providers, XNNPACK=${{ inputs.xnnpack }}, telemetry compiled out (--no_telemetry), Release, deployment target 16.0, slices: iphoneos arm64, iphonesimulator arm64 and x86_64. SHA-256 of the zip: ${{ steps.zip.outputs.sha }}. Build provenance is attested for the zip."
+          gh release create "$tag" "${{ steps.zip.outputs.zip }}" "${{ steps.zip.outputs.zip }}.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "${{ steps.zip.outputs.ver }} binaries" --notes "$notes"
