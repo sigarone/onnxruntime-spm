@@ -75,14 +75,17 @@ jobs:
           python -m venv "$RUNNER_TEMP/venv"
           . "$RUNNER_TEMP/venv/bin/activate"
           pip install numpy packaging wheel setuptools pyyaml
-          # same CMake version ORT's own CI uses for this tag
-          cmv="$(cd ort/tools/ci_build && python -c 'from build_tool_info import get_tool_info; print(get_tool_info("cmake").version)' || true)"
-          echo "ORT pinned cmake: '$cmv'"
-          if [ -n "$cmv" ]; then pip install "cmake==$cmv"; fi
+          # same CMake version and digest ORT's own CI uses for this tag
+          read -r cmv cmsha < <(cd ort/tools/ci_build && python -c 'from build_tool_info import get_tool_info; i=get_tool_info("cmake"); print(i.version, i.sha512)')
+          echo "ORT pinned cmake: $cmv"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tgz" "https://github.com/Kitware/CMake/releases/download/v${cmv}/cmake-${cmv}-macos-universal.tar.gz"
+          echo "${cmsha}  $RUNNER_TEMP/cmake.tgz" | shasum -a 512 -c -
+          mkdir -p "$RUNNER_TEMP/cmake" && tar -xzf "$RUNNER_TEMP/cmake.tgz" -C "$RUNNER_TEMP/cmake" --strip-components=1
+          echo "$RUNNER_TEMP/cmake/CMake.app/Contents/bin" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           sudo xcode-select --switch "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
           xcodebuild -version
-          "$RUNNER_TEMP/venv/bin/cmake" --version
+          "$RUNNER_TEMP/cmake/CMake.app/Contents/bin/cmake" --version
 
       - name: Build settings
         run: python3 .github/ort-ios/make_build_settings.py --xnnpack "${{ matrix.variant == 'main' && inputs.xnnpack || 'false' }}" --out "$RUNNER_TEMP/settings.json"
