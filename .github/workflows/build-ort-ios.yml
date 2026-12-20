@@ -193,7 +193,7 @@ jobs:
 
       - name: Telemetry and content check (fails the build)
         run: |
-          .github/ort-ios/check_no_telemetry.sh "$PWD/ort/build/framework_out" "$PWD/ort/build/xcframework_info.json" "${{ inputs.xnnpack }}" 16.0 | tee "$RUNNER_TEMP/check.txt"
+          bash .github/ort-ios/check_no_telemetry.sh "$PWD/ort/build/framework_out" "$PWD/ort/build/xcframework_info.json" "${{ inputs.xnnpack }}" 16.0 | tee "$RUNNER_TEMP/check.txt"
           test "${PIPESTATUS[0]}" = "0"
           { echo '### Telemetry check'; echo '```'; cat "$RUNNER_TEMP/check.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -216,7 +216,7 @@ jobs:
           set -e
           rm -rf "$RUNNER_TEMP/unz" && mkdir "$RUNNER_TEMP/unz"
           unzip -q "${{ steps.zip.outputs.zip }}" -d "$RUNNER_TEMP/unz"
-          .github/ort-ios/check_no_telemetry.sh "$RUNNER_TEMP/unz" - "${{ inputs.xnnpack }}" 16.0 | tail -3
+          bash .github/ort-ios/check_no_telemetry.sh "$RUNNER_TEMP/unz" - "${{ inputs.xnnpack }}" 16.0 | tail -3
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
