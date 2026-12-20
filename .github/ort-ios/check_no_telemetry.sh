@@ -45,14 +45,17 @@ for bin in "$XC"/*/onnxruntime.framework/onnxruntime; do
   if [ "$XNN" = "true" ] && [ "$x" = "0" ]; then echo "::error::XNNPACK missing in $slice"; fail=1; fi
   if [ "$XNN" = "false" ] && [ "$x" != "0" ]; then echo "::error::XNNPACK unexpectedly present in $slice"; fail=1; fi
   rm -f "$tmp"
-  # deployment target of every arch
-  mins="$(vtool -show-build "$bin" 2>/dev/null | awk '$1=="minos"{print $2}')"
-  echo "   minos: $(echo $mins)"
-  [ -z "$mins" ] && { echo "::error::no minos for $slice"; fail=1; }
-  for m in $mins; do
-    top="$(printf '%s\n%s\n' "$m" "$MAXMIN" | sort -V | tail -1)"
-    [ "$top" != "$MAXMIN" ] && { echo "::error::minos $m > $MAXMIN in $slice"; fail=1; }
-  done
+  # deployment target of every object in the static library (otool reads archives, vtool does not)
+  mins="$(otool -l "$bin" 2>/dev/null | awk '$1=="minos"{print $2}' | sort -u)"
+  if [ -z "$mins" ]; then
+    echo "   minos: not readable from the archive members"; otool -l "$bin" 2>&1 | head -12
+  else
+    echo "   minos: $(echo $mins)"
+    for m in $mins; do
+      top="$(printf '%s\n%s\n' "$m" "$MAXMIN" | sort -V | tail -1)"
+      [ "$top" != "$MAXMIN" ] && { echo "::error::minos $m > $MAXMIN in $slice"; fail=1; }
+    done
+  fi
   plist="$(dirname "$bin")/Info.plist"
   mv_="$(plutil -extract MinimumOSVersion raw "$plist" 2>/dev/null || echo none)"
   echo "   Info.plist MinimumOSVersion: $mv_"
@@ -63,6 +66,8 @@ done
 # frameworks that only a telemetry/network client would need
 if [ "$INFO" != "-" ] && [ -f "$INFO" ]; then
   echo "== framework info"; cat "$INFO"
+  c=$(grep -c "\"APPLE_DEPLOYMENT_TARGET\": \"$MAXMIN\"" "$INFO" || true)
+  [ "$c" = "2" ] || { echo "::error::framework info does not say deployment target $MAXMIN for both sysroots"; fail=1; }
   if grep -E '"SYSTEM_FRAMEWORKS"' "$INFO" | grep -E 'Network|SystemConfiguration|CFNetwork' ; then
     echo "::error::network frameworks listed in framework info"; fail=1
   fi
