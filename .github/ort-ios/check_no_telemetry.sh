@@ -7,8 +7,10 @@ fail=0
 XC="$ROOT/onnxruntime.xcframework"
 [ -d "$XC" ] || { echo "missing $XC"; exit 1; }
 
-FORBID_CI=(events.data.microsoft OneCollector 1ds TelemetryInitializer mobile.events NSURLSession SCNetworkReachability)
+FORBID_CI=(events.data.microsoft OneCollector TelemetryInitializer mobile.events NSURLSession SCNetworkReachability)
 FORBID_CS=("MAT::")
+# the 1DS telemetry SDK name as a whole word (a plain substring match also hits symbols such as ...Pool1DSliding...)
+FORBID_WORD=("1DS")
 INFO_ONLY=(ORT_DISABLE_TELEMETRY)
 
 n=0
@@ -29,6 +31,11 @@ for bin in "$XC"/*/onnxruntime.framework/onnxruntime; do
     c=$(grep -c -F -- "$pat" "$tmp" || true)
     echo "   forbidden(cs) $pat: $c"
     [ "$c" != "0" ] && { echo "::error::telemetry trace '$pat' in $slice"; grep -F -m3 -- "$pat" "$tmp"; fail=1; }
+  done
+  for pat in "${FORBID_WORD[@]}"; do
+    c=$(grep -c -w -F -- "$pat" "$tmp" || true)
+    echo "   forbidden(word) $pat: $c"
+    [ "$c" != "0" ] && { echo "::error::telemetry trace '$pat' in $slice"; grep -w -F -m3 -- "$pat" "$tmp"; fail=1; }
   done
   for pat in "${INFO_ONLY[@]}"; do
     echo "   info $pat: $(grep -c -F -- "$pat" "$tmp" || true)"
